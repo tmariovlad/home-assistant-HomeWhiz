@@ -230,13 +230,22 @@ class HomewhizBluetoothUpdateCoordinator(HomewhizCoordinator):
             # Only a disconnect of the live connection may tear it down.
             # A late callback from a superseded client would otherwise kill
             # a fresh, healthy connection established in the meantime.
-            if (
-                client is not None
-                and self._connection is not None
-                and client is not self._connection
-            ):
-                _LOGGER.debug("Ignoring disconnect from a stale connection")
-                return
+            if client is not None and self._connection is not None:
+                if client is not self._connection:
+                    _LOGGER.debug("Ignoring disconnect from a stale connection")
+                    return
+                # bleak_retry_connector reuses one client for every connect
+                # attempt, and BlueZ retries on the same object as well. A
+                # failed attempt fires this callback with that client, then the
+                # callback waits for the lock while connect() succeeds on it.
+                # The client delivering a real disconnect is no longer
+                # connected, so a connected one means the link is up again.
+                if self._connection.is_connected:
+                    _LOGGER.debug(
+                        "Ignoring disconnect from an earlier connect attempt, "
+                        "the link is up again"
+                    )
+                    return
             async with self._device_lock:
                 self._device = None
             # Ensure device is disconnected
