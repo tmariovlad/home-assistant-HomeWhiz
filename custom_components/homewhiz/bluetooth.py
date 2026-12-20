@@ -63,6 +63,8 @@ class HomewhizBluetoothUpdateCoordinator(HomewhizCoordinator):
         self._device_lock = asyncio.Lock()
         self._connection: BleakClient | None = None
         self._connection_lock = asyncio.Lock()
+        # The task waiting in establish_connection(), so kill() can stop it
+        self._connect_task: asyncio.Task | None = None
         self.alive = True
         # To ensure that only one reconnect is performed at a time
         self.reconnecting_lock = asyncio.Lock()
@@ -94,12 +96,16 @@ class HomewhizBluetoothUpdateCoordinator(HomewhizCoordinator):
 
                 # How to clear disconnected_callback?
                 _LOGGER.debug("Establishing connection")
-                self._connection = await establish_connection(
-                    client_class=BleakClient,
-                    device=self._device,
-                    disconnected_callback=self.disconnected_callback,
-                    name=self.address,
-                )
+                self._connect_task = asyncio.current_task()
+                try:
+                    self._connection = await establish_connection(
+                        client_class=BleakClient,
+                        device=self._device,
+                        disconnected_callback=self.disconnected_callback,
+                        name=self.address,
+                    )
+                finally:
+                    self._connect_task = None
 
             def _raise_cant_connect() -> None:
                 msg = "Can't connect"
@@ -326,6 +332,13 @@ class HomewhizBluetoothUpdateCoordinator(HomewhizCoordinator):
     async def kill(self) -> None:
         _LOGGER.debug("[%s] Killing connection", self.address)
         self.alive = False  # set FIRST, before calling disconnect()
+        # establish_connection() retries for up to about a minute while
+        # holding the lock. Waiting for it would keep the integration
+        # connecting to the device after the entry was unloaded.
+        task = self._connect_task
+        if task is not None and task is not asyncio.current_task():
+            _LOGGER.debug("[%s] Cancelling connect attempt in progress", self.address)
+            task.cancel()
         async with self._connection_lock:
             if self._connection is not None:
                 with contextlib.suppress(Exception):
