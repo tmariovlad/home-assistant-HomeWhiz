@@ -44,6 +44,7 @@ def _make_coordinator(scheduled: list) -> HomewhizBluetoothUpdateCoordinator:
     coord._connection_lock = asyncio.Lock()
     coord._device = None
     coord._device_lock = asyncio.Lock()
+    coord._connect_task = None
     hass = Mock()
     hass.create_task = scheduled.append
     hass.async_create_background_task = lambda coro, name: scheduled.append(coro)
@@ -146,6 +147,64 @@ def test_disconnect_without_client_tears_down() -> None:
 
     assert coord._connection is None
     assert live.disconnect_calls == 1
+
+
+def test_kill_cancels_a_connect_attempt_in_progress() -> None:
+    """Unloading must stop a pending connect, not wait for it to finish.
+
+    A connect attempt with retries can run for over a minute. If kill() only
+    waits for it, the integration keeps talking to the washer after the
+    entry was unloaded, then connects and drops the link again.
+    """
+
+    async def run() -> None:
+        coord = _make_coordinator([])
+        coord._hass = coord.hass
+        coord._reconnect_interval = None
+        coord._reconnect_interval_task = None
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def establish(**_kwargs: Any) -> Any:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        with (
+            patch(
+                "custom_components.homewhiz.bluetooth.bluetooth.async_ble_device_from_address",
+                return_value=object(),
+            ),
+            patch(
+                "custom_components.homewhiz.bluetooth.establish_connection",
+                side_effect=establish,
+            ),
+        ):
+            connecting = asyncio.create_task(coord.connect())
+            await asyncio.wait_for(started.wait(), timeout=2)
+            await asyncio.wait_for(coord.kill(), timeout=2)
+            assert cancelled.is_set()
+            with pytest.raises(asyncio.CancelledError):
+                await connecting
+            assert coord._connection is None
+
+    asyncio.run(run())
+
+
+def test_kill_from_inside_connect_does_not_cancel_itself() -> None:
+    """kill() awaited by the task that is connecting must not cancel that task."""
+
+    async def run() -> None:
+        coord = _make_coordinator([])
+        coord._reconnect_interval_task = None
+        coord._connect_task = asyncio.current_task()
+        await asyncio.wait_for(coord.kill(), timeout=2)
+        assert not coord.alive
+
+    asyncio.run(run())
 
 
 class _WritingClient:
