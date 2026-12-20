@@ -119,10 +119,33 @@ def test_stale_client_disconnect_is_ignored() -> None:
     assert coord._connection is live
 
 
-def test_live_client_disconnect_tears_down() -> None:
+def test_disconnect_from_earlier_attempt_on_same_client_is_ignored() -> None:
+    """bleak_retry_connector reuses one client for every connect attempt, and BlueZ
+    retries on the same object too. A failed attempt fires the disconnected callback
+    with that client; the callback waits for the connection lock while connect()
+    finishes on the same client. By then the link is up again, so tearing it down
+    would kill a healthy connection."""
     scheduled: list = []
     coord = _make_coordinator(scheduled)
-    live: Any = _FakeClient()
+    reused: Any = _FakeClient(connected=True)
+    coord._connection = reused
+
+    asyncio.run(coord.handle_disconnect(reused))
+    for coro in scheduled:
+        coro.close()
+
+    assert reused.disconnect_calls == 0
+    assert coord._connection is reused
+    assert scheduled == []
+    coord.hass.add_job.assert_not_called()
+
+
+def test_live_client_disconnect_tears_down() -> None:
+    # bleak delivers the disconnected callback after the client has dropped the
+    # link, so the current client reports not connected here.
+    scheduled: list = []
+    coord = _make_coordinator(scheduled)
+    live: Any = _FakeClient(connected=False)
     coord._connection = live
 
     asyncio.run(coord.handle_disconnect(live))
@@ -131,6 +154,7 @@ def test_live_client_disconnect_tears_down() -> None:
 
     assert coord._connection is None
     assert live.disconnect_calls == 1
+    coord.hass.add_job.assert_called_once()
 
 
 def test_disconnect_without_client_tears_down() -> None:
